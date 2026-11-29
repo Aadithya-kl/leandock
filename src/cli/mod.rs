@@ -22,9 +22,8 @@ use crate::prerun::write_override_file;
 use crate::profiler::{discover_compose_file, ComposeDriver, ContainerRuntimeKind, HostProfile};
 use crate::proxy::start_proxy_daemon;
 use crate::report::{
-    capture_benchmark_snapshot, collect_live_container_stats, format_analyze_json,
-    format_benchmark_report, format_status_json, print_analyze_report, print_doctor_report,
-    print_status_report, try_collect_live_container_stats, OutputFormat,
+    capture_benchmark_snapshot, collect_live_container_stats, format_benchmark_report,
+    print_analyze_report, print_doctor_report, print_status_report, OutputFormat,
 };
 
 #[derive(Debug, Parser)]
@@ -52,12 +51,6 @@ pub enum BenchFormatArg {
     Json,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ReportFormatArg {
-    Text,
-    Json,
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Zero-touch dry-run: inspect hardware tier, ignored services, and proposed optimizations.
@@ -68,9 +61,6 @@ pub enum Commands {
         /// Preview Redis/Valkey ephemeral cache mode (`allkeys-lru` + `--save ""`).
         #[arg(long)]
         ephemeral_cache: bool,
-        /// Output format (`text` or `json`).
-        #[arg(long, value_enum, default_value_t = ReportFormatArg::Text)]
-        format: ReportFormatArg,
     },
 
     /// Generate non-destructive `.leandock/compose.override.yml`, apply safe optimizations, and start stack.
@@ -138,11 +128,7 @@ pub enum Commands {
     },
 
     /// Show live container RAM/CPU, zram compression, KSM savings, and Wake-on-Request states.
-    Status {
-        /// Output format (`text` or `json`).
-        #[arg(long, value_enum, default_value_t = ReportFormatArg::Text)]
-        format: ReportFormatArg,
-    },
+    Status,
 
     /// Capture reproducible Before vs. After resource metrics (RAM, Swap/zram, Disk, Processes, Startup).
     Bench {
@@ -177,8 +163,7 @@ pub async fn run() -> Result<()> {
         Commands::Analyze {
             file,
             ephemeral_cache,
-            format,
-        } => cmd_analyze(&cwd, file.as_deref(), ephemeral_cache, format),
+        } => cmd_analyze(&cwd, file.as_deref(), ephemeral_cache),
         Commands::Up {
             file,
             engine,
@@ -221,7 +206,7 @@ pub async fn run() -> Result<()> {
             start_proxy_daemon(&profile, &cwd, &port_map).await
         }
         Commands::Quadlet { file, output } => cmd_quadlet(&cwd, file.as_deref(), &output),
-        Commands::Status { format } => cmd_status(format),
+        Commands::Status => cmd_status(),
         Commands::Bench {
             file,
             format,
@@ -236,12 +221,7 @@ pub async fn run() -> Result<()> {
     }
 }
 
-fn cmd_analyze(
-    cwd: &Path,
-    file: Option<&Path>,
-    ephemeral_cache: bool,
-    format: ReportFormatArg,
-) -> Result<()> {
+fn cmd_analyze(cwd: &Path, file: Option<&Path>, ephemeral_cache: bool) -> Result<()> {
     let profile = HostProfile::detect();
     let compose_path = discover_compose_file(file, cwd)?;
     let compose = ParsedCompose::from_file(&compose_path)?;
@@ -257,25 +237,12 @@ fn cmd_analyze(
 
     let plan = build_optimization_plan(&compose, &opts);
     let backup_mgr = BackupManager::default_for_host(profile.platform.is_root);
-    let mut errors = Vec::new();
-    let host_preview = match backup_mgr
+    let host_preview = backup_mgr
         .start_session()
-        .and_then(|mut s| apply_host_tuning(&profile, cwd, &mut s, true))
-    {
-        Ok(report) => Some(report),
-        Err(e) => {
-            errors.push(format!("host tuning preview unavailable: {e:#}"));
-            None
-        }
-    };
+        .ok()
+        .and_then(|mut s| apply_host_tuning(&profile, cwd, &mut s, true).ok());
 
-    match format {
-        ReportFormatArg::Text => print_analyze_report(&profile, &plan, host_preview.as_ref()),
-        ReportFormatArg::Json => println!(
-            "{}",
-            format_analyze_json(&profile, &plan, host_preview.as_ref(), errors)?
-        ),
-    }
+    print_analyze_report(&profile, &plan, host_preview.as_ref());
     Ok(())
 }
 
@@ -580,31 +547,15 @@ fn cmd_quadlet(cwd: &Path, file: Option<&Path>, output: &Path) -> Result<()> {
     }
 }
 
-fn cmd_status(format: ReportFormatArg) -> Result<()> {
+fn cmd_status() -> Result<()> {
     let profile = HostProfile::detect();
     let runtime_bin = match profile.runtime.active_runtime {
         ContainerRuntimeKind::Podman => "podman",
         _ => "docker",
     };
+    let containers = collect_live_container_stats(runtime_bin);
     let kernel_stats = read_kernel_memory_stats();
-    match format {
-        ReportFormatArg::Text => {
-            print_status_report(&collect_live_container_stats(runtime_bin), &kernel_stats)
-        }
-        ReportFormatArg::Json => {
-            let (containers, errors) = match try_collect_live_container_stats(runtime_bin) {
-                Ok(rows) => (rows, Vec::new()),
-                Err(e) => (
-                    Vec::new(),
-                    vec![format!("container stats unavailable: {e:#}")],
-                ),
-            };
-            println!(
-                "{}",
-                format_status_json(&containers, &kernel_stats, errors)?
-            )
-        }
-    }
+    print_status_report(&containers, &kernel_stats);
     Ok(())
 }
 
