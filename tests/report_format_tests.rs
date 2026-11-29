@@ -11,7 +11,7 @@ use leandock::profiler::{
     ComposeDriver, ContainerRuntimeKind, HardwareInfo, HostProfile, RuntimeInfo,
 };
 use leandock::report::{
-    format_analyze_json, format_status_json, parse_cpu_percent, parse_mem_usage_mb, parse_size_mb,
+    format_analyze_json_report_with_errors, format_status_json_report_with_errors,
     LiveContainerStat,
 };
 use serde_json::Value;
@@ -68,7 +68,7 @@ fn lxc_non_root_profile() -> HostProfile {
 }
 
 #[test]
-fn analyze_json_includes_tier_skipped_tiers_and_service_limits() {
+fn analyze_json_includes_capability_tiers_and_service_limits() {
     let profile = lxc_non_root_profile();
     let compose = ParsedCompose::from_yaml_str(COMPOSE_YAML, None).expect("parse compose");
     let plan = build_optimization_plan(
@@ -87,36 +87,26 @@ fn analyze_json_includes_tier_skipped_tiers_and_service_limits() {
     };
 
     let json: Value = serde_json::from_str(
-        &format_analyze_json(&profile, &plan, Some(&preview), Vec::new()).unwrap(),
+        &format_analyze_json_report_with_errors(&profile, &plan, Some(&preview), Vec::new())
+            .unwrap(),
     )
     .expect("analyze output must be valid JSON");
 
-    assert_eq!(json["host"]["os"], "linux");
-    assert_eq!(json["host"]["virtualization"], "lxc");
-    assert_eq!(json["host"]["is_root"], false);
+    let platform = &json["host"]["platform"];
+    assert_eq!(platform["os"], "linux");
+    assert_eq!(platform["virtualization"], "lxc");
+    assert_eq!(platform["is_root"], false);
 
-    // Non-root LXC: tiers 1 & 2 full, tier 3 partial, tier 4 auto-skipped.
-    assert_eq!(json["detected_tier"], 3);
-    let tiers = json["tiers"].as_array().expect("tiers array");
-    assert_eq!(tiers.len(), 4);
-    let skipped = json["skipped_tiers"]
-        .as_array()
-        .expect("skipped_tiers array");
-    let skipped_ids: Vec<u64> = skipped
-        .iter()
-        .map(|t| t["tier"].as_u64().unwrap())
-        .collect();
-    assert_eq!(skipped_ids, vec![4]);
-    assert_eq!(tiers[2]["status"], "partial");
-    for t in skipped {
-        assert_eq!(t["status"], "skipped");
-        assert!(
-            !t["details"].as_str().unwrap_or_default().is_empty(),
-            "skipped tier must carry a reason: {t}"
-        );
-    }
+    // Non-root LXC: tiers 1 & 2 full, tier 3 partial, tier 4 auto-skipped with a reason.
+    let caps = &platform["capabilities"];
+    assert_eq!(caps["tier1_compose_and_db"], "full");
+    assert_eq!(caps["tier2_wake_proxy"], "full");
+    assert_eq!(caps["tier3_host_tuning"], "partial");
+    assert_eq!(caps["tier4_kernel_opt"], "skipped");
+    assert!(!caps["tier4_reason"].as_str().unwrap_or_default().is_empty());
 
-    let services = json["services"].as_array().expect("services array");
+    let plan_json = &json["optimization_plan"];
+    let services = plan_json["services"].as_array().expect("services array");
     assert_eq!(services.len(), plan.services.len());
     for svc in &plan.services {
         let row = services
@@ -135,11 +125,8 @@ fn analyze_json_includes_tier_skipped_tiers_and_service_limits() {
     let legacy = services.iter().find(|s| s["name"] == "legacy").unwrap();
     assert_eq!(legacy["ignored"], true);
 
-    assert_eq!(json["budget"]["effective_ram_mb"], plan.effective_ram_mb);
-    assert_eq!(
-        json["budget"]["estimated_savings_mb"],
-        plan.estimated_savings_mb
-    );
+    assert_eq!(plan_json["effective_ram_mb"], plan.effective_ram_mb);
+    assert_eq!(plan_json["estimated_savings_mb"], plan.estimated_savings_mb);
     assert_eq!(
         json["host_preview"]["skipped"][0],
         "non-root: daemon.json tuning skipped"
@@ -173,7 +160,7 @@ fn analyze_json_never_contains_commands_or_env_values() {
         .extra_env
         .insert("REDIS_PASSWORD".into(), "s3cr3t-env".into());
 
-    let out = format_analyze_json(&profile, &plan, None, Vec::new()).unwrap();
+    let out = format_analyze_json_report_with_errors(&profile, &plan, None, Vec::new()).unwrap();
     assert!(
         !out.contains("s3cr3t"),
         "credentials leaked into JSON: {out}"
@@ -181,7 +168,7 @@ fn analyze_json_never_contains_commands_or_env_values() {
     assert!(!out.contains("requirepass"));
 
     let json: Value = serde_json::from_str(&out).unwrap();
-    let row = json["services"]
+    let row = json["optimization_plan"]["services"]
         .as_array()
         .unwrap()
         .iter()
@@ -199,7 +186,7 @@ fn analyze_json_reports_collection_errors() {
     let compose = ParsedCompose::from_yaml_str(COMPOSE_YAML, None).expect("parse compose");
     let plan = build_optimization_plan(&compose, &TunerOptions::default());
     let json: Value = serde_json::from_str(
-        &format_analyze_json(
+        &format_analyze_json_report_with_errors(
             &profile,
             &plan,
             None,
@@ -243,34 +230,35 @@ fn status_json_includes_containers_kernel_stats_and_wake_states() {
         ksm_saved_mb: 10.0,
     };
 
-    let json: Value =
-        serde_json::from_str(&format_status_json(&containers, &kernel, Vec::new()).unwrap())
-            .expect("status output must be valid JSON");
+    let json: Value = serde_json::from_str(
+        &format_status_json_report_with_errors(&containers, &kernel, Vec::new()).unwrap(),
+    )
+    .expect("status output must be valid JSON");
 
     let rows = json["containers"].as_array().expect("containers array");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["name"], "api");
-    assert_eq!(rows[0]["cpu_percent"], 1.25);
-    assert_eq!(rows[0]["mem_used_mb"], 48.0);
-    assert_eq!(rows[0]["mem_limit_mb"], 256.0);
-    assert_eq!(rows[0]["cpu_text"], "1.25%");
-    assert_eq!(rows[0]["mem_text"], "48MiB / 256MiB");
-    assert_eq!(rows[1]["mem_used_mb"], 0.0);
+    assert_eq!(rows[0]["cpu_percent_value"], 1.25);
+    assert_eq!(rows[0]["memory_usage_bytes"], 48 * 1024 * 1024);
+    assert_eq!(rows[0]["memory_limit_bytes"], 256 * 1024 * 1024);
+    assert_eq!(rows[0]["cpu_percent"], "1.25%");
+    assert_eq!(rows[0]["mem_usage"], "48MiB / 256MiB");
+    assert_eq!(rows[1]["memory_usage_bytes"], 0);
     assert_eq!(rows[0]["idle_mode"], "Wake Proxy: Active");
     assert_eq!(rows[1]["idle_mode"], "Wake Proxy: Sleeping (0 MB)");
 
-    assert_eq!(json["kernel"]["zram_active"], true);
-    assert_eq!(json["kernel"]["zram_ratio"], 3.0);
-    assert_eq!(json["kernel"]["ksm_active"], true);
-    assert_eq!(json["kernel"]["ksm_pages_sharing"], 2560);
-    assert_eq!(json["kernel"]["ksm_saved_mb"], 10.0);
+    assert_eq!(json["kernel_memory"]["zram_active"], true);
+    assert_eq!(json["kernel_memory"]["zram_ratio"], 3.0);
+    assert_eq!(json["kernel_memory"]["ksm_active"], true);
+    assert_eq!(json["kernel_memory"]["ksm_pages_sharing"], 2560);
+    assert_eq!(json["kernel_memory"]["ksm_saved_mb"], 10.0);
     assert_eq!(json["errors"], serde_json::json!([]));
 }
 
 #[test]
 fn status_json_reports_runtime_errors() {
     let json: Value = serde_json::from_str(
-        &format_status_json(
+        &format_status_json_report_with_errors(
             &[],
             &KernelMemoryStats::default(),
             vec!["container stats unavailable: docker not found".into()],
@@ -283,32 +271,49 @@ fn status_json_reports_runtime_errors() {
 }
 
 #[test]
-fn parses_docker_stats_numbers() {
-    assert_eq!(parse_cpu_percent("1.25%"), Some(1.25));
-    assert_eq!(parse_cpu_percent(" 0.00% "), Some(0.0));
-    assert_eq!(parse_cpu_percent("--"), None);
-    assert_eq!(parse_size_mb("48MiB"), Some(48.0));
-    assert_eq!(parse_size_mb("1.5GiB"), Some(1536.0));
-    assert_eq!(parse_size_mb("512KiB"), Some(0.5));
-    assert_eq!(parse_size_mb("0B"), Some(0.0));
-    assert_eq!(parse_size_mb("2MB"), Some(2e6 / 1048576.0));
-    assert_eq!(parse_size_mb("12parsecs"), None);
-    assert_eq!(
-        parse_mem_usage_mb("48MiB / 256MiB"),
-        (Some(48.0), Some(256.0))
-    );
-    assert_eq!(parse_mem_usage_mb("--"), (None, None));
+fn status_json_parses_docker_stats_numbers() {
+    let row = |cpu: &str, mem: &str| LiveContainerStat {
+        name: "c".into(),
+        state: "running".into(),
+        cpu_percent: cpu.into(),
+        mem_usage: mem.into(),
+        idle_mode: "Always-On".into(),
+    };
+    let containers = vec![
+        row(" 0.00% ", "1.5GiB / 2GB"),
+        row("--", "--"),
+        row("1%", "12parsecs / 512KiB"),
+    ];
+    let json: Value = serde_json::from_str(
+        &format_status_json_report_with_errors(
+            &containers,
+            &KernelMemoryStats::default(),
+            Vec::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let rows = json["containers"].as_array().unwrap();
+    assert_eq!(rows[0]["cpu_percent_value"], 0.0);
+    assert_eq!(rows[0]["memory_usage_bytes"], 1536 * 1024 * 1024);
+    assert_eq!(rows[0]["memory_limit_bytes"], 2_000_000_000u64);
+    assert_eq!(rows[1]["cpu_percent_value"], Value::Null);
+    assert_eq!(rows[1]["memory_usage_bytes"], Value::Null);
+    assert_eq!(rows[1]["memory_limit_bytes"], Value::Null);
+    assert_eq!(rows[2]["memory_usage_bytes"], Value::Null);
+    assert_eq!(rows[2]["memory_limit_bytes"], 512 * 1024);
 }
 
 #[test]
 fn status_json_with_no_containers_is_still_valid() {
     let json: Value = serde_json::from_str(
-        &format_status_json(&[], &KernelMemoryStats::default(), Vec::new()).unwrap(),
+        &format_status_json_report_with_errors(&[], &KernelMemoryStats::default(), Vec::new())
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(json["containers"], serde_json::json!([]));
-    assert_eq!(json["kernel"]["zram_active"], false);
-    assert_eq!(json["kernel"]["ksm_active"], false);
+    assert_eq!(json["kernel_memory"]["zram_active"], false);
+    assert_eq!(json["kernel_memory"]["ksm_active"], false);
 }
 
 fn write_compose_fixture() -> tempfile::TempDir {
@@ -329,9 +334,15 @@ fn cli_analyze_format_json_prints_only_json() {
     assert!(out.status.success(), "{out:?}");
 
     let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
-    assert!(json["detected_tier"].as_u64().unwrap() >= 1);
-    assert!(json["skipped_tiers"].is_array());
-    assert_eq!(json["services"].as_array().unwrap().len(), 4);
+    assert!(json["host"]["platform"]["capabilities"].is_object());
+    assert_eq!(
+        json["optimization_plan"]["services"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(json["errors"].is_array());
     assert!(
         !dir.path().join(".leandock").exists(),
         "analyze must stay zero-touch"
@@ -369,8 +380,8 @@ fn cli_status_format_json_prints_only_json() {
 
     let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
     assert!(json["containers"].is_array());
-    assert!(json["kernel"]["zram_active"].is_boolean());
-    assert!(json["kernel"]["ksm_active"].is_boolean());
+    assert!(json["kernel_memory"]["zram_active"].is_boolean());
+    assert!(json["kernel_memory"]["ksm_active"].is_boolean());
     assert!(json["errors"].is_array());
 }
 
