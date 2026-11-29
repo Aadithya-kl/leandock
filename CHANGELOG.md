@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `leandock analyze --format json` and `leandock status --format json` for machine-readable output (default `text` output is unchanged).
+- `leandock analyze --format json` and `leandock status --format json` for machine-readable output (default `text`/`table` output is unchanged). Analyze JSON never includes tuned command lines or injected environment values (only `tunes_command` and `extra_env_keys`), and both reports list collection failures in an `errors` array; `leandock status` no longer aborts when the container runtime is unreachable.
 
 ## [0.2.0] - 2026-11-25
 
